@@ -1,571 +1,660 @@
 /**
- * Courses (catalog listing) page controller — premium redesign.
+ * Course Detail page controller.
  *
- * Drives the #courses-list grid on pages/courses.html: search, sort,
- * category filter (via ?category=<id> set from the homepage's category
- * chips) and pagination — all backed by GET /courses through
- * Catalog.listCourses(), which only ever returns PUBLISHED+PUBLIC courses
- * (see backend/src/services/publicCourse.service.js).
+ * Reads `?slug=` from the URL (the site's clean-URL convention given a
+ * static file server — see serve-static.js and the super-admin
+ * `course-form.html?id=` precedent). Fetches:
+ *   1. GET /courses/:slug         -> public course detail (spec 11-12)
+ *   2. GET /courses/:slug/curriculum -> public curriculum preview (spec 13)
  *
- * State (search/sort/category/page) is mirrored into the URL query string
- * so a filtered/paginated view is a shareable, reload-safe link. NONE of
- * that state/URL/API logic changed in this redesign — only the rendered
- * markup (cc-* premium card/hero/toolbar) and two presentational additions
- * that reuse existing state: a "clear search" button, and real (never
- * fabricated) course/category counts in the hero, sourced the same way
- * home.js's trust-strip counts are (pagination.total / categories length).
+ * IMPORTANT (spec 14-15, 45): this file NEVER requests or renders anything
+ * from the Phase 8 video/Bunny authorization surface. The curriculum
+ * response contains only title/order/type/duration/isFreePreview per
+ * lesson — there is no protected video URL to accidentally expose because
+ * the backend never sends one to this endpoint.
  *
- * Phase C1 (information architecture): the page was re-ordered into
- * hero -> skill areas -> catalogue -> guidance. The "Skill areas" cards are
- * rendered from the SAME real categories as the filter chips (one
- * Catalog.listCategories() call) and drive the SAME state.category through
- * selectCategory() — there is no second filter state or second fetch.
+ * A missing/invalid/unpublished slug all resolve to the SAME "Course not
+ * found" state (spec 23, 49) — this file does not attempt to distinguish
+ * them, matching the backend's deliberate non-disclosure.
  */
 
-(function initCoursesListPage() {
-  const listEl = document.getElementById('courses-list');
-  const summaryEl = document.getElementById('results-summary');
-  const filtersForm = document.getElementById('filters-form');
-  const searchInput = document.getElementById('search-input');
-  const searchClearBtn = document.getElementById('search-clear');
-  const sortSelect = document.getElementById('sort-select');
-  const categoryFilterEl = document.getElementById('category-filter');
-  const categoryBlockEl = document.getElementById('category-block');
-  const skillGridEl = document.getElementById('skill-areas-grid');
-  const catalogEl = document.getElementById('catalog');
-  const heroStatsEl = document.getElementById('hero-stats');
-  const heroStatsSkeletonEl = document.getElementById('hero-stats-skeleton');
-  const paginationEl = document.getElementById('pagination');
-  const paginationStatusEl = document.getElementById('pagination-status');
-  const prevPageBtn = document.getElementById('prev-page');
-  const nextPageBtn = document.getElementById('next-page');
+(function initCourseDetailPage() {
+  const loadingEl = document.getElementById('loading-state');
+  const errorEl = document.getElementById('error-state');
+  const contentEl = document.getElementById('course-content');
 
-  const PAGE_LIMIT = 12;
-
-  const state = {
-    search: '',
-    sort: 'newest',
-    category: '',
-    categoryName: '', // display-only, filled in once category chips load
-    page: 1,
-  };
-
-  const esc = (v) => Format.escapeHtml(v);
-
-  function readStateFromUrl() {
+  function getSlug() {
     const params = new URLSearchParams(window.location.search);
-    state.search = params.get('search') || '';
-    state.sort = params.get('sort') || 'newest';
-    state.category = params.get('category') || '';
-    const page = parseInt(params.get('page'), 10);
-    state.page = Number.isFinite(page) && page > 0 ? page : 1;
+    return (params.get('slug') || '').trim();
   }
 
-  function writeStateToUrl() {
-    const params = new URLSearchParams();
-    if (state.search) params.set('search', state.search);
-    if (state.sort && state.sort !== 'newest') params.set('sort', state.sort);
-    if (state.category) params.set('category', state.category);
-    if (state.page > 1) params.set('page', String(state.page));
-    const qs = params.toString();
-    const newUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}`;
-    window.history.replaceState({}, '', newUrl);
+  function showError(title, message) {
+    loadingEl.hidden = true;
+    contentEl.hidden = true;
+    errorEl.hidden = false;
+    document.getElementById('error-title').textContent = title;
+    document.getElementById('error-message').textContent = message;
   }
 
-  function updateSearchClearVisibility() {
-    if (!filtersForm) return;
-    filtersForm.classList.toggle('has-query', Boolean(searchInput.value));
+  function setSeo(course) {
+    const title = `${course.title} — The Knight Club`;
+    const description = course.shortDescription || `Learn ${course.title} on The Knight Club.`;
+    // window.location.origin (not a hardcoded/placeholder domain) so the
+    // canonical/OG URL is correct on whichever host this actually deploys
+    // to (spec 20-21, 41) — config.js only defines the API origin, not the
+    // site's own, and inventing one here would risk silently pointing SEO
+    // metadata at the wrong domain.
+    const canonicalUrl = `${window.location.origin}/pages/course.html?slug=${encodeURIComponent(course.slug)}`;
+
+    document.title = title;
+    document.getElementById('page-title').textContent = title;
+    document.getElementById('page-description').setAttribute('content', description);
+    document.getElementById('page-canonical').setAttribute('href', canonicalUrl);
+
+    document.getElementById('og-title').setAttribute('content', title);
+    document.getElementById('og-description').setAttribute('content', description);
+    document.getElementById('og-url').setAttribute('content', canonicalUrl);
+    const ogImage = document.getElementById('og-image');
+    if (ogImage && course.thumbnail) ogImage.setAttribute('content', course.thumbnail);
+    // no thumbnail: keep the static brand image set in course.html
+
+    setStructuredData(course, canonicalUrl);
   }
 
-  // ---- Deterministic branded fallback thumbnail (no image on the course) ----
-  // Same approach as home.js's fallbackThumb(): a hash of the course's own
-  // data picks a geometric layout + hue, so cards stay visually varied and
-  // intentional without any external asset or fabricated content.
-
-  function hash(str) {
-    let h = 2166136261;
-    const s = String(str || '');
-    for (let i = 0; i < s.length; i++) {
-      h ^= s.charCodeAt(i);
-      h = Math.imul(h, 16777619);
-    }
-    return h >>> 0;
+  /**
+   * JSON-LD Course schema (spec 22). Only properties for which real data
+   * exists are included — no rating/review/enrollment counts are ever
+   * fabricated (spec 22, 50): this app has no review system, so
+   * `aggregateRating`/`review` are simply never emitted, not filled with
+   * placeholder numbers.
+   */
+  function setStructuredData(course, canonicalUrl) {
+    const data = {
+      '@context': 'https://schema.org',
+      '@type': 'Course',
+      name: course.title,
+      description: course.shortDescription || course.description || undefined,
+      url: canonicalUrl,
+      ...(course.thumbnail ? { image: course.thumbnail } : {}),
+      ...(course.instructor
+        ? { provider: { '@type': 'Organization', name: 'The Knight Club' }, author: { '@type': 'Person', name: course.instructor.name } }
+        : { provider: { '@type': 'Organization', name: 'The Knight Club' } }),
+      ...(course.pricing
+        ? {
+            offers: {
+              '@type': 'Offer',
+              price: (course.pricing.salePrice / 100).toFixed(2),
+              priceCurrency: course.pricing.currency,
+              availability: 'https://schema.org/InStock',
+              url: canonicalUrl,
+            },
+          }
+        : {}),
+    };
+    // Escape "</" so a course title/description containing a literal
+    // "</script>" cannot break out of this inline JSON-LD block (textContent
+    // already prevents HTML injection into the page; this additionally
+    // guards the script tag's own boundary, since a raw "</script" inside
+    // the JSON text would still terminate the tag early in the parser).
+    document.getElementById('course-structured-data').textContent = JSON.stringify(data).replace(/<\//g, '<\\/');
   }
 
-  function initialsFor(course) {
-    const words = String(course.title || '')
-      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-      .split(/\s+/)
-      .filter(Boolean);
-    if (words.length >= 2) return (words[0][0] + words[1][0]).toUpperCase();
-    if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
-    const cat = course.category && course.category.name;
-    if (cat) return String(cat).slice(0, 2).toUpperCase();
-    return 'NC';
-  }
-
-  function fallbackThumbHtml(course) {
-    const seed = hash(course.slug || course.title);
-    const v = seed % 4;
-    const hue = 258 + ((seed >>> 3) % 5) * 6;
-    const lx = 18 + ((seed >>> 5) % 64);
-    const ly = 14 + ((seed >>> 9) % 56);
-    return `
-      <div class="cc-thumb-art cc-art-v${v}" aria-hidden="true" style="--art-hue:${hue};--art-x:${lx}%;--art-y:${ly}%;">
-        <span class="cc-art-shape cc-art-shape-a"></span>
-        <span class="cc-art-shape cc-art-shape-b"></span>
-        <span class="cc-art-initials">${esc(initialsFor(course))}</span>
-      </div>`;
-  }
-
-  const ARROW_SVG =
-    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg>';
-
-  // Same glyph used by the navbar's cart icon (public-shell.js) and the
-  // course detail page's Add to Cart button, so the icon reads consistently
-  // everywhere it appears.
-  const CART_SVG =
-    '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>';
-  const CHECK_SVG =
-    '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
-
-  // One primary action per card ("View Course" / "Go to Learning"), plus a
-  // small secondary Add to Cart icon-button for paid courses the student
-  // doesn't already own — mirrors the buy-card on course.html (Cart.js),
-  // just compact enough to sit in a catalogue card footer.
-  function ctaHtml(slug, owned) {
-    return owned
-      ? `<a class="cc-cta cc-cta-owned" href="learning.html">Go to Learning ${ARROW_SVG}</a>`
-      : `<a class="cc-cta" href="course.html?slug=${encodeURIComponent(slug)}">View Course ${ARROW_SVG}</a>`;
-  }
-
-  function cartBtnHtml(course) {
-    const canAddToCart = Boolean(course.id) && course.pricing && !course.pricing.isFree;
-    return canAddToCart
-      ? `<button type="button" class="cc-cart-btn" data-course-id="${esc(course.id)}" aria-label="Add ${esc(course.title)} to cart" title="Add to cart">${CART_SVG}</button>`
-      : '';
-  }
-
-  // Best-effort, signed-in only: swap the CTA on courses the student owns.
-  // Ownership is display-only; the backend re-checks it on every real action.
-  let ownedPromise = null;
-  function getOwnedSlugs() {
-    if (!ownedPromise) {
-      ownedPromise = (async () => {
-        try {
-          if (typeof Auth === 'undefined' || !(await Auth.init())) return new Set();
-          const dash = await Api.get('/students/me/dashboard');
-          return new Set((dash.myLearnings || []).map((l) => l.slug).filter(Boolean));
-        } catch { return new Set(); }
-      })();
-    }
-    return ownedPromise;
-  }
-  async function markOwned() {
-    const owned = await getOwnedSlugs();
-    if (!owned.size) return;
-    listEl.querySelectorAll('.cc-card[data-slug]').forEach((card) => {
-      if (!owned.has(card.dataset.slug)) return;
-      const slot = card.querySelector('.cc-cta-slot');
-      if (slot) slot.innerHTML = ctaHtml(card.dataset.slug, true);
-      // Already owned: no point offering Add to Cart on this card.
-      const cartBtn = card.querySelector('.cc-cart-btn');
-      if (cartBtn) cartBtn.remove();
-    });
-  }
-
-  function courseCardHtml(course) {
-    const href = `course.html?slug=${encodeURIComponent(course.slug)}`;
-    const original = Format.originalPrice(course.pricing);
-    const price = Format.price(course.pricing);
+  function renderMetaTop(course) {
+    const wrap = document.getElementById('detail-meta-top');
     const level = Format.level(course.metadata && course.metadata.level);
+    const badges = [];
+    if (course.category) badges.push(`<span class="badge">${Format.escapeHtml(course.category.name)}</span>`);
+    if (level) badges.push(`<span class="badge badge-muted">${Format.escapeHtml(level)}</span>`);
+    wrap.innerHTML = badges.length ? `<div class="course-card-meta" style="margin-bottom: var(--space-4);">${badges.join('')}</div>` : '';
+  }
+
+  function renderMetaRow(course) {
+    const row = document.getElementById('course-meta-row');
+    const parts = [];
+    if (course.instructor) parts.push(`by <strong style="color:var(--color-text);">${Format.escapeHtml(course.instructor.name)}</strong>`);
     const duration = Format.durationFromMinutes(course.metadata && course.metadata.durationMinutes);
-    const pricing = course.pricing;
-    const pct = pricing && !pricing.isFree && pricing.basePrice > pricing.salePrice && pricing.basePrice > 0
-      ? Math.round((1 - pricing.salePrice / pricing.basePrice) * 100) : 0;
-    // Fallback art is pre-rendered (hidden) alongside the <img> whenever a
-    // thumbnail URL exists, so a broken/placeholder image (404, blank,
-    // "image not included" watermark, etc.) can swap to it instantly via
-    // onerror with no flash of missing content and no extra network call.
-    const fallbackMarkup = fallbackThumbHtml(course);
-    return `
-      <article class="cc-card" data-slug="${esc(course.slug)}">
-        <a class="cc-thumb" href="${href}" tabindex="-1" aria-hidden="true">
-          ${course.thumbnail
-            ? `<img src="${esc(course.thumbnail)}" alt="${esc(course.title)}${course.category ? ` — ${esc(course.category.name)} course` : ' — course thumbnail'}" width="640" height="360" loading="lazy" decoding="async" onerror="this.closest('.cc-thumb').classList.add('cc-thumb-broken');this.remove();" />${fallbackMarkup}`
-            : fallbackMarkup}
-          <div class="cc-badges">
-            ${course.category ? `<span class="cc-badge cc-badge-cat">${esc(course.category.name)}</span>` : ''}
-            ${level ? `<span class="cc-badge">${esc(level)}</span>` : ''}
-          </div>
-        </a>
-        <div class="cc-body">
-          <h3 class="cc-title"><a class="cc-title-link" href="${href}">${esc(course.title)}</a></h3>
-          ${course.shortDescription ? `<p class="cc-desc">${esc(Format.truncate(course.shortDescription, 110))}</p>` : ''}
-          ${course.instructor || duration ? `<p class="cc-instructor">${[course.instructor && esc(course.instructor.name), duration && esc(duration)].filter(Boolean).join(' · ')}</p>` : ''}
-          <div class="cc-foot">
-            <span class="cc-price">
-              ${price ? `<span class="cc-price-now">${esc(price)}</span>` : ''}
-              ${original ? `<span class="cc-price-was">${esc(original)}</span>` : ''}
-              ${pct ? `<span class="cc-off">${pct}% off</span>` : ''}
-            </span>
-            <span class="cc-cta-group">
-              ${cartBtnHtml(course)}
-              <span class="cc-cta-slot">${ctaHtml(course.slug, false)}</span>
-            </span>
-          </div>
-        </div>
-      </article>`;
+    if (duration) parts.push(duration);
+    if (course.metadata && course.metadata.language) parts.push(course.metadata.language.toUpperCase());
+    row.innerHTML = parts.map((p, i) => (i === 0 ? p : `<span class="dot">•</span>${p}`)).join(' ');
   }
 
-  function skeletonCards(n) {
-    return Array.from({ length: n })
-      .map(
-        () => `
-        <div class="cc-card cc-skeleton" aria-hidden="true">
-          <div class="cc-thumb skeleton"></div>
-          <div class="cc-body">
-            <span class="skeleton cc-sk-line"></span>
-            <span class="skeleton cc-sk-line cc-sk-short"></span>
-            <span class="skeleton cc-sk-line cc-sk-meta"></span>
-            <span class="skeleton cc-sk-line cc-sk-price"></span>
-          </div>
-        </div>`
-      )
-      .join('');
-  }
+  /**
+   * The admin editor for course.description is a plain textarea — instructors
+   * write "headings" and "bullets" the way anyone types in a text box: a
+   * short line as a heading, lines starting with •/-/* as a list, blank
+   * lines between paragraphs. Previously this all went into one <p> via
+   * textContent (CSS white-space: pre-line kept the line breaks but not
+   * the structure), so bullets rendered as a wall of "• " characters
+   * in-line instead of an actual list, and heading lines looked identical
+   * to body text. This turns that same plain text into real <h3>/<ul>/<p>
+   * markup — still 100% escaped, never raw admin HTML — so it reads the
+   * way it was evidently intended to.
+   */
+  function renderDescription(course) {
+    const container = document.getElementById('course-description');
+    const raw = (course.description || course.shortDescription || '').trim();
+    if (!raw) { container.innerHTML = ''; return; }
 
-  function renderEmpty() {
-    listEl.innerHTML = `
-      <div class="cc-state">
-        <h3>No courses match your current search.</h3>
-        <p>Try a broader keyword, check the spelling, or explore another category.</p>
-        <button class="btn btn-outline" id="clear-filters" type="button">Reset filters</button>
-      </div>`;
-    const clearBtn = document.getElementById('clear-filters');
-    if (clearBtn) clearBtn.addEventListener('click', clearFilters);
-  }
-
-  function renderCatalogEmpty() {
-    listEl.innerHTML = `
-      <div class="cc-state">
-        <h3>No courses yet</h3>
-        <p>New courses will appear here as soon as they are published.</p>
-      </div>`;
-  }
-
-  function renderError(err) {
-    listEl.innerHTML = `
-      <div class="cc-state">
-        <h3>Unable to load courses right now.</h3>
-        <p>${err instanceof TypeError && !navigator.onLine ? 'You appear to be offline. Check your connection and try again.' : 'We couldn\u2019t reach the course catalogue. Please check your connection and try again in a moment.'}</p>
-        <button class="btn btn-outline" id="retry-courses" type="button">Try Again</button>
-      </div>`;
-    const retry = document.getElementById('retry-courses');
-    if (retry) retry.addEventListener('click', load);
-  }
-
-  function renderPagination(pagination) {
-    if (!pagination || pagination.totalPages <= 1) {
-      paginationEl.hidden = true;
-      return;
+    const BULLET_RE = /^[•\-*]\s+/;
+    // A short line (no terminal punctuation, under ~60 chars) that isn't
+    // itself a bullet reads as a heading the admin typed inline — e.g.
+    // "🔑 Key Pillars of Social Media Marketing".
+    function looksLikeHeading(line) {
+      if (BULLET_RE.test(line)) return false;
+      if (line.length > 70) return false;
+      if (/[.!?,;:]$/.test(line)) return false;
+      return true;
     }
-    paginationEl.hidden = false;
-    paginationStatusEl.textContent = `Page ${pagination.page} of ${pagination.totalPages}`;
-    prevPageBtn.disabled = pagination.page <= 1;
-    nextPageBtn.disabled = pagination.page >= pagination.totalPages;
-  }
 
-  function renderSummary(pagination) {
-    if (!pagination || pagination.total === 0) {
-      summaryEl.innerHTML = state.search || state.category
-        ? `No courses found${state.search ? ` for "${esc(state.search)}"` : ''}.`
-        : 'No courses found.';
-      return;
+    const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length > 0);
+    const htmlParts = [];
+    let listBuffer = [];
+
+    function flushList() {
+      if (!listBuffer.length) return;
+      htmlParts.push(`<ul class="cd-desc-list">${listBuffer.map((item) => `<li>${Format.escapeHtml(item)}</li>`).join('')}</ul>`);
+      listBuffer = [];
     }
-    const count = `${pagination.total} course${pagination.total === 1 ? '' : 's'} found`;
-    if (state.search) {
-      summaryEl.innerHTML = `Search results for "${esc(state.search)}"<span class="cc-summary-sub">${esc(count)}</span>`;
-    } else if (state.category && state.categoryName) {
-      summaryEl.innerHTML = `${esc(state.categoryName)}<span class="cc-summary-sub">${esc(count)}</span>`;
-    } else {
-      summaryEl.textContent = pagination.page === 1 ? `All Courses — ${count}` : count;
-    }
-  }
 
-  // ---- Hero stats: real counts only, added never fabricated -----------------
-
-  function addHeroStat(kind, count) {
-    if (!heroStatsEl || !Number.isFinite(count) || count < 1) return;
-    if (heroStatsEl.querySelector(`[data-stat="${kind}"]`)) return;
-    const label = kind === 'courses'
-      ? (count === 1 ? 'course' : 'courses')
-      : (count === 1 ? 'category' : 'categories');
-    const li = document.createElement('li');
-    li.className = 'cc-stat';
-    li.setAttribute('data-stat', kind);
-    li.innerHTML = `<strong>${esc(count)}</strong><span>${esc(label)}</span>`;
-    heroStatsEl.appendChild(li);
-    heroStatsEl.hidden = false;
-    if (heroStatsSkeletonEl) heroStatsSkeletonEl.hidden = true;
-  }
-
-  function addHeroPlainStat(text) {
-    if (!heroStatsEl) return;
-    const li = document.createElement('li');
-    li.className = 'cc-stat cc-stat-plain';
-    li.innerHTML = `<span class="cc-stat-dot" aria-hidden="true"></span><span>${esc(text)}</span>`;
-    heroStatsEl.appendChild(li);
-    heroStatsEl.hidden = false;
-    if (heroStatsSkeletonEl) heroStatsSkeletonEl.hidden = true;
-  }
-
-  // ---- Category selection: ONE code path for chips AND skill-area cards -------
-
-  /** Reflects state.category onto every category control (chips + skill cards). */
-  function syncCategoryUI() {
-    document.querySelectorAll('[data-category]').forEach((btn) => {
-      const active = (btn.getAttribute('data-category') || '') === state.category;
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-    });
-  }
-
-  function scrollToCatalog() {
-    if (!catalogEl) return;
-    SmoothScroll.scrollTo(catalogEl);
-  }
-
-  function selectCategory(id, name, { scroll = false } = {}) {
-    state.category = id || '';
-    state.categoryName = state.category ? (name || '') : '';
-    state.page = 1;
-    syncCategoryUI();
-    writeStateToUrl();
-    load();
-    if (scroll) scrollToCatalog();
-  }
-
-  function skillCardHtml(c, index) {
-    const hue = 250 + (hash(c.id || c.name) % 8) * 8;
-    const mark = String(c.name || '').trim().slice(0, 2).toUpperCase() || String(index + 1);
-    return `
-      <li>
-        <button type="button" class="cc-skill${state.category === c.id ? ' is-active' : ''}" data-category="${esc(c.id)}" data-name="${esc(c.name)}" aria-pressed="${state.category === c.id ? 'true' : 'false'}" style="--skill-hue:${hue};">
-          <span class="cc-skill-mark" aria-hidden="true">${esc(mark)}</span>
-          <span class="cc-skill-name">${esc(c.name)}</span>
-          <span class="cc-skill-go" aria-hidden="true">${ARROW_SVG}</span>
-          <span class="sr-only">Show ${esc(c.name)} courses</span>
-        </button>
-      </li>`;
-  }
-
-  async function loadCategoryChips() {
-    if (!categoryFilterEl) return;
-    try {
-      const data = await Catalog.listCategories({ sort: 'name', limit: 20 });
-      if (!data.items.length) return; // keep hidden
-
-      if (state.category) {
-        const match = data.items.find((c) => c.id === state.category);
-        if (match) state.categoryName = match.name;
-      }
-
-      const allChip = `<button type="button" class="cc-cat-chip${state.category ? '' : ' is-active'}" data-category="" aria-pressed="${state.category ? 'false' : 'true'}">All Courses</button>`;
-      const chips = data.items
-        .map(
-          (c) =>
-            `<button type="button" class="cc-cat-chip${state.category === c.id ? ' is-active' : ''}" data-category="${esc(c.id)}" data-name="${esc(c.name)}" aria-pressed="${state.category === c.id ? 'true' : 'false'}">${esc(c.name)}</button>`
-        )
-        .join('');
-      categoryFilterEl.innerHTML = allChip + chips;
-      categoryFilterEl.hidden = false;
-      if (categoryBlockEl) categoryBlockEl.hidden = false;
-
-      // Skill-area cards: same real categories, same fetch, same state.
-      if (skillGridEl) {
-        skillGridEl.innerHTML = data.items.map(skillCardHtml).join('');
-        skillGridEl.hidden = false;
-      }
-
-      // One delegated listener per container (chips + cards share selectCategory).
-      const onPick = (scroll) => (e) => {
-        const btn = e.target.closest('[data-category]');
-        if (!btn) return;
-        selectCategory(btn.getAttribute('data-category') || '', btn.getAttribute('data-name') || btn.textContent.trim(), { scroll });
-      };
-      categoryFilterEl.addEventListener('click', onPick(false));
-      if (skillGridEl) skillGridEl.addEventListener('click', onPick(true));
-
-      // Re-sync once the controls exist (state may have changed while loading).
-      syncCategoryUI();
-      addHeroStat('categories', data.items.length);
-    } catch {
-      // Category chips are a secondary filter aid; fail silently.
-    }
-  }
-
-  async function load() {
-    listEl.innerHTML = skeletonCards(PAGE_LIMIT);
-    summaryEl.textContent = 'Loading courses…';
-    try {
-      const data = await Catalog.listCourses({
-        search: state.search || undefined,
-        category: state.category || undefined,
-        sort: state.sort,
-        page: state.page,
-        limit: PAGE_LIMIT,
-      });
-
-      if (!data || !Array.isArray(data.items)) throw new Error('malformed');
-      if (!data.items.length) {
-        if (state.search || state.category) {
-          renderEmpty();
-        } else {
-          renderCatalogEmpty();
-        }
-        renderSummary(data.pagination);
-        renderPagination(data.pagination);
+    lines.forEach((line) => {
+      if (BULLET_RE.test(line)) {
+        listBuffer.push(line.replace(BULLET_RE, ''));
         return;
       }
-
-      listEl.innerHTML = data.items.map(courseCardHtml).join('');
-      markOwned();
-      renderSummary(data.pagination);
-      renderPagination(data.pagination);
-
-      // Only add the course-count hero stat from the unfiltered, first-page
-      // load, so it reflects the whole catalog rather than a filtered view.
-      if (data.pagination && !state.search && !state.category && state.page === 1) {
-        addHeroStat('courses', Number(data.pagination.total));
+      flushList();
+      if (looksLikeHeading(line)) {
+        htmlParts.push(`<h3 class="cd-desc-heading">${Format.escapeHtml(line)}</h3>`);
+      } else {
+        htmlParts.push(`<p>${Format.escapeHtml(line)}</p>`);
       }
-    } catch (err) {
-      renderError(err);
-      summaryEl.textContent = '';
-      paginationEl.hidden = true;
-      // Stats fetch won't resolve either in this case — stop the skeleton
-      // shimmer rather than leaving it animating indefinitely.
-      if (heroStatsSkeletonEl) heroStatsSkeletonEl.hidden = true;
+    });
+    flushList();
+
+    container.innerHTML = htmlParts.join('');
+  }
+
+  function renderOutcomesAndRequirements(course) {
+    const outcomes = (course.metadata && course.metadata.learningOutcomes) || [];
+    const requirements = (course.metadata && course.metadata.requirements) || [];
+    const tags = (course.metadata && course.metadata.tags) || [];
+
+    if (outcomes.length) {
+      document.getElementById('outcomes-block').hidden = false;
+      document.getElementById('outcomes-list').innerHTML = outcomes
+        .map((o) => `<li>${Format.escapeHtml(o)}</li>`)
+        .join('');
+    }
+    if (requirements.length) {
+      document.getElementById('requirements-block').hidden = false;
+      document.getElementById('requirements-list').innerHTML = requirements
+        .map((r) => `<li>${Format.escapeHtml(r)}</li>`)
+        .join('');
+    }
+    if (tags.length) {
+      document.getElementById('tags-block').hidden = false;
+      document.getElementById('tags-row').innerHTML = tags
+        .map((t) => `<span class="badge badge-muted">${Format.escapeHtml(t)}</span>`)
+        .join('');
     }
   }
 
-  // ---- Add to Cart (catalogue cards) ---------------------------------------
-  //
-  // One delegated listener on the list container — course cards are
-  // re-rendered wholesale on every load() (filter/search/page change), so a
-  // per-card listener would be lost each time. Mirrors the course detail
-  // page's Add to Cart button (course-detail.js): same Cart.addToCart call,
-  // same 401/409 handling, same Auth.requireAuth() gate on click.
-  function wireCartButtons() {
-    if (!listEl || typeof Cart === 'undefined') return;
-    listEl.addEventListener('click', async (e) => {
-      const btn = e.target.closest('.cc-cart-btn');
-      if (!btn || btn.disabled) return;
-      const courseId = btn.dataset.courseId;
-      if (!courseId) return;
+  /**
+   * The buy card has exactly ONE primary action visible at a time — never
+   * a stack of "In Cart" + "Enroll now" + "Start Learning" + "View Cart"
+   * together (that was the bug: nothing ever hid the other three once one
+   * of them turned on). This is the single place that decides which one.
+   *
+   * States, in priority order:
+   *   OWNED      — student already has access -> only "Start Learning"
+   *   IN_CART    — paid course sitting in the cart -> "In Cart" (disabled)
+   *                + "View Cart"
+   *   DEFAULT    — not owned, not in cart -> "Enroll now" (+ "Add to Cart"
+   *                for paid courses, wired separately in wireAddToCartButton)
+   */
+  function setBuyCardState(state, course) {
+    const enrollBtn = document.getElementById('enroll-btn');
+    const addToCartBtn = document.getElementById('add-to-cart-btn');
+    const startLink = document.getElementById('start-learning-link');
+    const goToCartLink = document.getElementById('go-to-cart-link');
+    const secureNote = document.getElementById('buy-secure-note');
 
+    if (state === 'owned') {
+      enrollBtn.hidden = true;
+      addToCartBtn.hidden = true;
+      goToCartLink.hidden = true;
+      startLink.hidden = false;
+      startLink.href = `learn.html?courseId=${encodeURIComponent(course.id)}`;
+      if (secureNote) secureNote.hidden = true; // nothing to pay for anymore
+    } else if (state === 'in-cart') {
+      startLink.hidden = true;
+      enrollBtn.hidden = true;
+      if (addToCartBtn) {
+        addToCartBtn.hidden = false;
+        addToCartBtn.disabled = true;
+        const label = addToCartBtn.querySelector('.label');
+        if (label) label.textContent = 'In Cart';
+      }
+      goToCartLink.hidden = false;
+    } else {
+      startLink.hidden = true;
+      goToCartLink.hidden = true;
+      enrollBtn.hidden = false;
+      // addToCartBtn's own hidden/disabled state is managed by
+      // wireAddToCartButton (it stays hidden for free courses entirely).
+    }
+  }
+
+  /**
+   * Checks whether the signed-in student already owns this course, via the
+   * same /students/me/dashboard + myLearnings lookup home.js uses for its
+   * course cards (spec-consistent: no separate "am I enrolled" endpoint
+   * exists, and this one is already authenticated + already proven out).
+   * Guests and API failures both resolve to "not owned" — never block the
+   * default buy flow on this secondary check.
+   */
+  async function checkOwnership(course) {
+    if (!Auth.isAuthenticated()) return false;
+    try {
+      const dash = await Api.get('/students/me/dashboard');
+      const owned = new Set((dash.myLearnings || []).map((l) => l.slug).filter(Boolean));
+      return owned.has(course.slug);
+    } catch {
+      return false; // never block the page on this
+    }
+  }
+
+  function renderBuyCard(course) {
+    const original = Format.originalPrice(course.pricing);
+    document.getElementById('buy-price').textContent = Format.price(course.pricing);
+    const originalEl = document.getElementById('buy-original');
+    if (original) {
+      originalEl.hidden = false;
+      originalEl.textContent = original;
+    }
+    // Discount % badge next to the price (purely cosmetic — derived from
+    // existing pricing fields, no new data dependency). Left unset (no
+    // badge) for free courses or when there's no discount.
+    const priceRow = document.getElementById('buy-price') && document.getElementById('buy-price').closest('.cd-price-row');
+    if (priceRow) {
+      const p = course.pricing;
+      if (p && !p.isFree && p.basePrice > p.salePrice) {
+        const pct = Math.round((1 - p.salePrice / p.basePrice) * 100);
+        priceRow.setAttribute('data-discount', `${pct}%`);
+      } else {
+        priceRow.removeAttribute('data-discount');
+      }
+    }
+    if (course.thumbnail) {
+      const wrap = document.getElementById('buy-thumb-wrap');
+      wrap.hidden = false;
+      document.getElementById('buy-thumb').src = course.thumbnail;
+      document.getElementById('buy-thumb').alt = course.title;
+    }
+    setBuyCardState('default', course);
+    wireEnrollButton(course);
+    // Phase 29: Add to Cart button. Wired after the enroll button so both
+    // CTAs are handled in one place. The Add to Cart button is only shown
+    // for paid, available courses where the student is not already enrolled.
+    wireAddToCartButton(course);
+
+    // Ownership check is async and secondary to the rest of the card —
+    // the default (not-owned) state is already correct and on-screen the
+    // moment this resolves, this only upgrades it if the student already
+    // has the course.
+    checkOwnership(course).then((owned) => {
+      if (owned) setBuyCardState('owned', course);
+    });
+  }
+
+  /**
+   * Phase 29: Wires the Add to Cart button on the course detail buy card.
+   *
+   * BUTTON STATES:
+   *   hidden         — free course, or student is already enrolled (handled
+   *                    by wireEnrollButton showing "Start Learning" instead)
+   *   ADD TO CART    — not in cart, not owned
+   *   IN CART        — already in cart (shows go-to-cart link too)
+   *   LOADING        — during the add request
+   *   ERROR          — recoverable: button returns to previous state
+   *
+   * Cart.js must be loaded for this to work. If it isn't (e.g. older page
+   * cache), the button remains hidden and the enroll button still works.
+   *
+   * NOTE: Coupon codes are NOT applied on the Course Detail page. Coupon
+   * application happens exclusively on the Checkout page (Phase 34).
+   */
+  function wireAddToCartButton(course) {
+    const btn = document.getElementById('add-to-cart-btn');
+    const goToCartLink = document.getElementById('go-to-cart-link');
+    const alertEl = document.getElementById('buy-alert');
+
+    // Guard: Cart module must be available, and course must be a paid,
+    // available course (free courses have no cart CTA).
+    if (!btn || typeof Cart === 'undefined') return;
+    if (!course.pricing || course.pricing.isFree) return;
+
+    // Show the button (it's hidden by default in HTML).
+    btn.hidden = false;
+
+    let _inCart = false;
+    const enrollBtn = document.getElementById('enroll-btn');
+    const startLink = document.getElementById('start-learning-link');
+
+    // BUGFIX: this used to only hide enroll-btn, leaving start-learning-link
+    // (hidden only by setBuyCardState's own 'in-cart' branch, which this
+    // function never calls) still visible — so "In Cart" + "Enroll now" +
+    // "Start Learning" + "View Cart" could all render stacked at once. This
+    // is the second place the card's buttons get toggled (the first is
+    // setBuyCardState above), so it must hide the exact same set.
+    function setInCartState(inCart) {
+      _inCart = inCart;
+      const labelEl = btn.querySelector('.label');
+      if (inCart) {
+        if (labelEl) labelEl.textContent = 'In Cart';
+        btn.disabled = true; // already in cart — no re-add
+        if (goToCartLink) goToCartLink.hidden = false;
+        // One primary action at a time: once it's in the cart, "Enroll
+        // now" and "Start Learning" (both competing actions) step aside
+        // in favour of "View Cart" -> checkout.
+        if (enrollBtn) enrollBtn.hidden = true;
+        if (startLink) startLink.hidden = true;
+      } else {
+        if (labelEl) labelEl.textContent = 'Add to Cart';
+        btn.disabled = false;
+        if (goToCartLink) goToCartLink.hidden = true;
+        if (enrollBtn) enrollBtn.hidden = false;
+      }
+    }
+
+    // Check if course is already in cart (non-blocking; button is usable
+    // immediately and state updates when the check resolves).
+    Cart.getCart().then((cartData) => {
+      if (!cartData || !cartData.items) return;
+      const alreadyInCart = cartData.items.some((item) => item.courseId === course.id);
+      if (alreadyInCart) setInCartState(true);
+    }).catch(() => { /* silent — button stays in ADD state */ });
+
+    btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
+
+      // Require authentication (redirects to login with return path if not signed in).
       try {
         await Auth.requireAuth();
       } catch {
         return; // requireAuth handles the redirect
       }
 
+      const labelEl = btn.querySelector('.label');
+      const prevLabel = labelEl ? labelEl.textContent : 'Add to Cart';
       btn.disabled = true;
-      btn.classList.add('is-loading');
+      if (labelEl) labelEl.textContent = 'Adding…';
+      Forms.hideAlert(alertEl);
 
       try {
-        await Cart.addToCart(courseId);
-        btn.classList.remove('is-loading');
-        btn.classList.add('is-added');
-        btn.innerHTML = CHECK_SVG;
-        btn.setAttribute('aria-label', 'Already in cart');
-        btn.title = 'In cart';
-        if (typeof StudentUI !== 'undefined' && StudentUI.toast) {
-          StudentUI.toast('Added to cart!', 'success');
+        const { alreadyInCart } = await Cart.addToCart(course.id);
+        setInCartState(true);
+        if (!alreadyInCart) {
+          // Show a brief success toast; don't block the page.
+          if (typeof StudentUI !== 'undefined' && StudentUI.toast) {
+            StudentUI.toast('Added to cart!', 'success');
+          }
         }
       } catch (err) {
-        btn.classList.remove('is-loading');
+        // Specific error codes from the backend:
+        //   ALREADY_OWNED / 409  → student already has the course
+        //   400                  → course unavailable
+        //   401                  → not authenticated (should not reach here)
         if (err && err.status === 409) {
-          // Already purchased — nothing useful left for this button to do.
-          btn.remove();
+          // Already purchased -> collapse the whole card down to the one
+          // state that's actually true now: "Start Learning", nothing else.
+          setBuyCardState('owned', course);
         } else if (err && err.status === 401) {
           Auth.handleSessionError(err);
         } else {
-          // Recoverable: let the student try again.
+          // Recoverable: restore button state.
           btn.disabled = false;
+          if (labelEl) labelEl.textContent = prevLabel;
+          Forms.showAlert(alertEl, (err && err.message) || 'Could not add to cart. Please try again.', 'error');
         }
       }
     });
   }
 
-  function clearFilters() {
-    state.search = '';
-    state.category = '';
-    state.categoryName = '';
-    state.page = 1;
-    searchInput.value = '';
-    updateSearchClearVisibility();
-    syncCategoryUI();
-    writeStateToUrl();
-    load();
-  }
 
-  function init() {
-    readStateFromUrl();
-    searchInput.value = state.search;
-    sortSelect.value = state.sort;
-    updateSearchClearVisibility();
-    addHeroPlainStat('Learn at your pace');
+  /**
+   * Wires the "Enroll now" button to the Phase 15 payment flow. Course
+   * access itself is granted server-side by Phase 16 the moment the
+   * webhook confirms CAPTURED — this handler never declares "enrolled" on
+   * its own; it only reflects what the backend has already decided (spec
+   * Step 52, "CRITICAL ARCHITECTURE RULE").
+   */
+  function wireEnrollButton(course) {
+    const btn = document.getElementById('enroll-btn');
+    const alertEl = document.getElementById('buy-alert');
 
-    filtersForm.addEventListener('submit', (e) => {
-      e.preventDefault();
-      state.search = searchInput.value.trim();
-      state.page = 1;
-      writeStateToUrl();
-      load();
-    });
-
-    searchInput.addEventListener('input', updateSearchClearVisibility);
-
-    if (searchClearBtn) {
-      searchClearBtn.addEventListener('click', () => {
-        searchInput.value = '';
-        updateSearchClearVisibility();
-        searchInput.focus();
-        if (state.search) {
-          state.search = '';
-          state.page = 1;
-          writeStateToUrl();
-          load();
-        }
-      });
+    // A free course has nothing for Razorpay to charge (see
+    // A free course has nothing for Razorpay to charge (see
+    // payment.service.js#loadPurchasableCourse) — there is no "get it for
+    // free" action to offer here yet either. Keep the button visible (spec
+    // 21: no invented affordances) but explain rather than let it fail
+    // silently. Uses the backend's own `pricing.isFree` flag rather than
+    // re-deriving "free" from salePrice here, so this never drifts out of
+    // sync with whatever the backend actually treats as free.
+    if (course.pricing && course.pricing.isFree) {
+      btn.disabled = true;
+      btn.querySelector('.label').textContent = 'Not available yet';
+      return;
     }
 
-    sortSelect.addEventListener('change', () => {
-      state.sort = sortSelect.value;
-      state.page = 1;
-      writeStateToUrl();
-      load();
-    });
+    btn.addEventListener('click', async () => {
+      Forms.hideAlert(alertEl);
+      const user = await Auth.requireAuth(); // redirects to login (with return path) if signed out
+      Forms.setLoading(btn, true, 'Starting checkout…');
 
-    prevPageBtn.addEventListener('click', () => {
-      if (state.page <= 1) return;
-      state.page -= 1;
-      writeStateToUrl();
-      load();
-      scrollToCatalog();
+      await Payments.purchaseCourse({
+        courseId: course.id,
+        // NOTE (Phase 34): Coupon codes are no longer applied on the Course
+        // Detail page. Coupons are applied exclusively at the Checkout stage
+        // (cart → checkout → apply coupon). This legacy single-course enroll
+        // path does not pass a couponCode.
+        prefill: { fullName: user.fullName, mobile: user.mobile },
+        onVerified() {
+          Forms.setLoading(btn, false);
+          // PHASE 16 FIX (Issue #2): this message previously said "Payment
+          // confirmed — you now have access to this course", but onVerified
+          // fires the moment POST /payments/verify succeeds, which only
+          // proves the Checkout callback's signature is valid — that
+          // advances the Payment to AUTHORIZED (see
+          // payment.service.js#verifyCheckoutCallback), never CAPTURED.
+          // CAPTURED, and the Enrollment it produces, are only reached
+          // later, asynchronously, via the Razorpay webhook (spec Step 46).
+          // So at this exact moment access is NOT yet actually confirmed —
+          // the copy must not claim it is. It still says the payment step
+          // succeeded (true) and sets honest expectations for the brief
+          // wait, rather than a false "you now have access".
+          Forms.showAlert(
+            alertEl,
+            'Payment received — confirming your access, this only takes a moment…',
+            'success'
+          );
+          // The webhook creates the Enrollment the moment Razorpay confirms
+          // CAPTURED (server-side, asynchronous). This goes to the Learning
+          // Page rather than flipping any local "enrolled" state; learn.js
+          // re-checks real access from the server on load and shows its own
+          // brief loading/retry state if the webhook is still a moment
+          // behind — never a false unlock from this page.
+          setTimeout(() => {
+            window.location.href = `learn.html?courseId=${encodeURIComponent(course.id)}`;
+          }, 1200);
+        },
+        onFailed(message) {
+          Forms.setLoading(btn, false);
+          Forms.showAlert(alertEl, message || 'Payment failed. Please try again.', 'error');
+        },
+        onCancelled() {
+          Forms.setLoading(btn, false);
+          Forms.showAlert(alertEl, 'Checkout was closed before completing payment.', 'info');
+        },
+        onError(message) {
+          Forms.setLoading(btn, false);
+          Forms.showAlert(alertEl, message || 'Could not start checkout. Please try again.', 'error');
+        },
+      });
     });
+  }
 
-    nextPageBtn.addEventListener('click', () => {
-      state.page += 1;
-      writeStateToUrl();
-      load();
-      scrollToCatalog();
-    });
+  function lessonIcon() {
+    // Small neutral dot — deliberately not a play icon, since a visitor has
+    // no protected playback access from this page (spec 14-15).
+    return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" class="lesson-type-icon" aria-hidden="true">
+      <circle cx="12" cy="12" r="4" fill="currentColor"/>
+    </svg>`;
+  }
 
-    wireCartButtons();
-    loadCategoryChips();
-    load();
+  async function renderCurriculum(slug, courseId) {
+    const block = document.getElementById('curriculum-block');
+    const listEl = document.getElementById('curriculum-list');
+    const summaryEl = document.getElementById('curriculum-summary');
+    try {
+      const data = await Catalog.getCurriculum(slug);
+      const modules = data.modules || [];
+      if (!modules.length) return; // keep block hidden — nothing to preview yet
+
+      const totalLessons = modules.reduce((sum, m) => sum + m.lessons.length, 0);
+      block.hidden = false;
+      summaryEl.textContent = `${modules.length} module${modules.length === 1 ? '' : 's'} · ${totalLessons} lesson${totalLessons === 1 ? '' : 's'}`;
+
+      listEl.innerHTML = modules
+        .map((m, idx) => {
+          const lessonsHtml = m.lessons
+            .map((l) => {
+              // Free-preview lessons link to the real, authenticated Learning
+              // Page (Phase 13) so "Preview" is an actual working link, not
+              // decoration — but only Auth.requireAuth() there decides
+              // whether the visitor may actually watch it.
+              const previewHref = l.isFreePreview && courseId
+                ? `learn.html?courseId=${encodeURIComponent(courseId)}&lessonId=${encodeURIComponent(l.id)}`
+                : null;
+              const titleInner = `${lessonIcon()}<span>${Format.escapeHtml(l.title)}</span>${l.isFreePreview ? '<span class="badge badge-muted">Preview</span>' : ''}`;
+              const left = previewHref
+                ? `<a class="lesson-left" href="${previewHref}">${titleInner}</a>`
+                : `<span class="lesson-left">${titleInner}</span>`;
+              return `
+              <li>
+                ${left}
+                <span class="lesson-right">${Format.durationFromSeconds(l.durationSeconds)}</span>
+              </li>`;
+            })
+            .join('');
+          return `
+            <div class="curriculum-module${idx === 0 ? ' is-open' : ''}">
+              <button type="button" class="curriculum-module-header" aria-expanded="${idx === 0}">
+                <span>
+                  <span class="module-title">${Format.escapeHtml(m.title)}</span>
+                  <span class="module-sub"> · ${m.lessons.length} lesson${m.lessons.length === 1 ? '' : 's'}</span>
+                </span>
+                <svg class="chevron" width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+              <ul class="curriculum-lessons">${lessonsHtml || '<li><span class="lesson-left">No lessons published yet.</span></li>'}</ul>
+            </div>`;
+        })
+        .join('');
+
+      listEl.querySelectorAll('.curriculum-module-header').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const moduleEl = btn.closest('.curriculum-module');
+          const willOpen = !moduleEl.classList.contains('is-open');
+          moduleEl.classList.toggle('is-open', willOpen);
+          btn.setAttribute('aria-expanded', String(willOpen));
+        });
+      });
+    } catch {
+      // Curriculum is a secondary block; if it fails, the rest of the page
+      // (already rendered) still stands. No error banner for this alone.
+    }
+  }
+
+  /**
+   * Renders the Related Courses section from the same card DTO the /courses
+   * listing uses (spec 24-25). Real backend data only: the block stays
+   * hidden — never filled with anything invented — whenever the backend
+   * returns no related courses.
+   */
+  function renderRelatedCourses(relatedCourses) {
+    const block = document.getElementById('related-block');
+    const listEl = document.getElementById('related-list');
+    if (!relatedCourses || !relatedCourses.length) return; // keep hidden
+
+    listEl.innerHTML = relatedCourses
+      .map((course) => {
+        const href = `course.html?slug=${encodeURIComponent(course.slug)}`;
+        const original = Format.originalPrice(course.pricing);
+        return `
+          <a class="course-card" href="${href}">
+            <div class="course-card-thumb">
+              ${course.thumbnail
+                ? `<img src="${Format.escapeHtml(course.thumbnail)}" alt="" loading="lazy" />`
+                : `<div class="thumb-fallback" aria-hidden="true">${Format.escapeHtml((course.title || '?').charAt(0).toUpperCase())}</div>`}
+            </div>
+            <div class="course-card-body">
+              <div class="course-card-meta">
+                ${course.category ? `<span class="badge">${Format.escapeHtml(course.category.name)}</span>` : ''}
+              </div>
+              <h3 class="course-card-title">${Format.escapeHtml(course.title)}</h3>
+              ${course.instructor ? `<p class="course-card-instructor">by ${Format.escapeHtml(course.instructor.name)}</p>` : ''}
+              <div class="course-card-footer">
+                <span>
+                  <span class="price-current">${Format.escapeHtml(Format.price(course.pricing))}</span>
+                  ${original ? `<span class="price-original">${Format.escapeHtml(original)}</span>` : ''}
+                </span>
+              </div>
+            </div>
+          </a>`;
+      })
+      .join('');
+    block.hidden = false;
+  }
+
+  async function init() {
+    const slug = getSlug();
+    if (!slug) {
+      showError('Course not found', "This course doesn't exist or is no longer available.");
+      return;
+    }
+
+    try {
+      const data = await Catalog.getCourse(slug);
+      const course = data.course;
+
+      loadingEl.hidden = true;
+      errorEl.hidden = true;
+      contentEl.hidden = false;
+
+      setSeo(course);
+      renderMetaTop(course);
+      document.getElementById('crumb-title').textContent = course.title;
+      document.getElementById('course-title').textContent = course.title;
+      document.getElementById('course-short-desc').textContent = course.shortDescription || '';
+      renderMetaRow(course);
+      renderDescription(course);
+      renderOutcomesAndRequirements(course);
+      renderBuyCard(course);
+      renderRelatedCourses(data.relatedCourses);
+
+      // Curriculum is fetched after the main detail render so the page is
+      // useful even if this secondary call is slow (spec 21, 33, 68).
+      renderCurriculum(slug, course.id);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        showError('Course not found', "This course doesn't exist or is no longer available.");
+      } else if (err instanceof ApiError && err.isNetworkError) {
+        showError("Couldn't load this course", err.message);
+      } else {
+        showError('Something went wrong', 'Please try again in a moment.');
+      }
+    }
   }
 
   init();
