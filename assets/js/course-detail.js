@@ -55,7 +55,7 @@
     document.getElementById('og-description').setAttribute('content', description);
     document.getElementById('og-url').setAttribute('content', canonicalUrl);
     const ogImage = document.getElementById('og-image');
-    if (course.thumbnail) ogImage.setAttribute('content', course.thumbnail);
+    if (ogImage && course.thumbnail) ogImage.setAttribute('content', course.thumbnail);
     // no thumbnail: keep the static brand image set in course.html
 
     setStructuredData(course, canonicalUrl);
